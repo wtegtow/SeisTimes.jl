@@ -151,24 +151,26 @@ end
     s + t, s - t   # λP, λS
 end
 
-# Compute eigenvalues of symmetric 3x3 matrix using closed-form solution (Cardano's method). see, e.g.,
-# Siddique, Abu Bakar, and Tariq A. Khraishi. 
-# Eigenvalues and eigenvectors for 3×3 symmetric matrices: an analytical approach."
-# Journal of Advances in Mathematics and Computer Science 35.7 (2020): 106-118.
-@inline function _eigvals_3d(A11, A22, A33, A12, A13, A23)
-    q   = (A11 + A22 + A33) / 3.0
-    B11 = A11-q;  B22 = A22-q;  B33 = A33-q
-    p2  = B11*B11 + B22*B22 + B33*B33 + 2.0*(A12*A12 + A13*A13 + A23*A23)
-    p   = sqrt(p2 / 6.0)
-    p < 1e-14 && return q, q, q, true   # degenerate (isotropic)
-    inv_p = 1.0 / p
-    C11=B11*inv_p; C22=B22*inv_p; C33=B33*inv_p
-    C12=A12*inv_p; C13=A13*inv_p; C23=A23*inv_p
-    r   = (C11*(C22*C33 - C23*C23) - C12*(C12*C33 - C23*C13) + C13*(C12*C23 - C22*C13)) * 0.5
-    phi = acos(clamp(r, -1.0, 1.0)) / 3.0
-    λ1  = q + 2p*cos(phi)
-    λ3  = q + 2p*cos(phi + 2π/3)
-    return λ1, 3q - λ1 - λ3, λ3, false
+# Cardano's method for a symmetric 3×3 matrix, in descending eigenvalue order.
+# Siddique & Khraishi (2020), "Eigenvalues and eigenvectors for 3×3 symmetric
+# matrices: an analytical approach", J. Adv. Math. Comput. Sci. 35(7), 106–118.
+@inline function _eigvals_3d(A::SMatrix{3,3})
+    # Center the spectrum and scale it by the Frobenius norm of the deviation.
+    q = tr(A) / 3
+    B = A - q * I
+    p = sqrt(dot(B, B) / 6)
+    iszero(p) && return (q, q, q)
+
+    # The normalized matrix C has characteristic polynomial x³ - 3x - det(C).
+    C = B / p
+    r = clamp(det(C) / 2, -1.0, 1.0)
+    θ = acos(r) / 3
+
+    # Recover the extreme roots first, then use the trace for the middle one.
+    λ₁ = q + 2p * cos(θ)
+    λ₃ = q + 2p * cos(θ + 2π / 3)
+    λ₂ = 3q - λ₁ - λ₃
+    return λ₁, λ₂, λ₃
 end
 
 @inline function phase_velocity(c::Stiffness2D, n::SVector{2,Float64}, mode::Int)
@@ -179,8 +181,8 @@ end
 
 @inline function phase_velocity(c::Stiffness3D, n::SVector{3,Float64}, mode::Int)
     Γ = Γn(c, n)
-    λ1, λ2, λ3, _ = _eigvals_3d(Γ[1,1], Γ[2,2], Γ[3,3], Γ[1,2], Γ[1,3], Γ[2,3])
-    return mode == 1 ? sqrt(max(λ1, 0.0)) : mode == 2 ? sqrt(max(λ2, 0.0)) : sqrt(max(λ3, 0.0))
+    λ = _eigvals_3d(Γ)[mode]
+    return sqrt(max(λ, 0.0))
 end
 
 # Group velocity g_m = Γ(u_m) · (n / v_m).
@@ -199,53 +201,54 @@ end
 # Artificial viscosity 
 # ============================================================
 
+function _quadrant_angles(step)
+    step > 0 || throw(ArgumentError("deg_increment must be positive"))
+    angles = collect(0.0:step:90.0)
+    last(angles) == 90 || push!(angles, 90.0)
+    return angles
+end
+
 function _sample_directions(::Val{2}, deg_increment)
-    [(cos(θ), sin(θ)) for θ in deg2rad.(0:deg_increment:360)]
+    [SVector(cosd(θ), sind(θ)) for θ in _quadrant_angles(deg_increment)]
 end
 
 function _sample_directions(::Val{3}, deg_increment)
-    [(sin(φ)*cos(θ), sin(φ)*sin(θ), cos(φ))
-     for θ in deg2rad.(0:deg_increment:360)
-     for φ in deg2rad.(0:deg_increment:90)]
+    angles = _quadrant_angles(deg_increment)
+    directions = [SVector(sind(φ)*cosd(θ), sind(φ)*sind(θ), cosd(φ))
+                  for θ in angles for φ in angles if φ != 0]
+    push!(directions, SVector(0.0, 0.0, 1.0)) # sample the pole once
 end
 
-function compute_viscosities(solid::Solid{D,S}; deg_increment=3, viscosity_buffer=2.0, max_unique=nothing) where {D,S}
-    n_modes    = D
-    n_unique   = length(solid.unique_stiffnesses)
-    max_unique = something(max_unique, D == 2 ? 1000 : 100) # default: 1000 (2D), 100 (3D)
-
-    # Too many unique stiffnesses → skip direction sampling, use buffer directly
-    if n_unique > max_unique
-        @logger :warn "Number of unique stiffnesses ($n_unique) exceeds max_unique ($max_unique). " *
-                      "Using viscosity_buffer ($viscosity_buffer) as artificial viscosity. " *
-                      "If unstable, increase viscosity_buffer or max_unique."
-        return ntuple(_ -> SVector{D,Float64}(ntuple(_ -> viscosity_buffer, D)), n_modes)
-    end
-
-    @logger :debug "Computing artificial viscosities for $n_unique unique stiffnesses"
-    directions = _sample_directions(Val(D), deg_increment)
-
-    # [mode][dim] → maximum group velocity component seen over all stiffnesses/directions
-    max_visc = zeros(Float64, n_modes, D)
-
-    for c in solid.unique_stiffnesses
-        for raw_n in directions
-            n_sv = SVector{D,Float64}(raw_n)
-            nn   = norm(n_sv)
-            nn < 1e-15 && continue
-            n = n_sv / nn
-            for m in 1:n_modes
-                v_m = phase_velocity(c, n, m)
-                v_m < 1e-15 && continue
-                g_m = group_velocity(c, n, m)
-                for d in 1:D
-                    max_visc[m, d] = max(max_visc[m, d], abs(g_m[d] / v_m * viscosity_buffer))
-                end
+function viscosity_maximum(c, directions::AbstractVector{<:SVector{D}}) where D
+    peaks = zeros(MMatrix{D,D,Float64})
+    for n in directions
+        F = eigen(Γn(c, n))
+        for m in 1:D
+            j = D - m + 1 # eigenvalues ascend, wave modes descend
+            λ = F.values[j]
+            λ < 1e-30 && continue
+            # g / v = Γ(u) n / λ since λ = v²
+            ratio = Γn(c, F.vectors[:, j]) * n / λ
+            for d in 1:D
+                peaks[d, m] = max(peaks[d, m], abs(ratio[d]))
             end
         end
     end
+    return SMatrix(peaks)
+end
 
-    return ntuple(m -> SVector{D,Float64}(ntuple(d -> max_visc[m, d], D)), n_modes)
+function compute_viscosities(solid::Solid{D}; deg_increment=3) where D
+    stiffnesses = solid.unique_stiffnesses
+    directions = _sample_directions(Val(D), deg_increment)
+    @logger :debug "Computing artificial viscosities for $(length(stiffnesses)) unique stiffness tensors along $(length(directions)) directions"
+
+    # Each thread owns one result.
+    maxima = Vector{SMatrix{D,D,Float64,D*D}}(undef, length(stiffnesses))
+    Threads.@threads for i in eachindex(stiffnesses)
+        maxima[i] = viscosity_maximum(stiffnesses[i], directions)
+    end
+    peaks = reduce((a, b) -> max.(a, b), maxima)
+    return ntuple(m -> peaks[:, m], Val(D))
 end
 
 # ============================================================
@@ -265,7 +268,7 @@ function parse_source(sources::Union{String, AbstractVector, Tuple})
     return sources
 end
 
-# Dirty workaround to initiate source cube
+# Workaround to initiate source cube
 function traveltime_straight_ray(solid::Solid{D}, src, x_grid, mode; n_segments=10) where D
     r = sqrt(sum((x_grid[d] - src[d])^2 for d in 1:D))
     r < 1e-15 && return 0.0
@@ -416,36 +419,36 @@ end
 # ============================================================
 
 # TODO: refactor to multidimensional loop with CartesianIndices and unit offsets
-function calc_bcs!(T, grid_sizes::NTuple{2,Int}, N)
+function calc_bcs!(T, T_mask, grid_sizes::NTuple{2,Int}, N)
     nx, nz = grid_sizes
     for i in 1:nx, n in 1:N
-        T[i,n] = min(max(2*T[i,n+1] - T[i,n+2], T[i,n+2]), T[i,n])
+        T_mask[i,n] || (T[i,n] = min(max(2*T[i,n+1] - T[i,n+2], T[i,n+2]), T[i,n]))
         k = nz - n + 1
-        T[i,k] = min(max(2*T[i,k-1] - T[i,k-2], T[i,k-2]), T[i,k])
+        T_mask[i,k] || (T[i,k] = min(max(2*T[i,k-1] - T[i,k-2], T[i,k-2]), T[i,k]))
     end
     for k in 1:nz, n in 1:N
-        T[n,k] = min(max(2*T[n+1,k] - T[n+2,k], T[n+2,k]), T[n,k])
+        T_mask[n,k] || (T[n,k] = min(max(2*T[n+1,k] - T[n+2,k], T[n+2,k]), T[n,k]))
         i = nx - n + 1
-        T[i,k] = min(max(2*T[i-1,k] - T[i-2,k], T[i-2,k]), T[i,k])
+        T_mask[i,k] || (T[i,k] = min(max(2*T[i-1,k] - T[i-2,k], T[i-2,k]), T[i,k]))
     end
 end
 
-function calc_bcs!(T, grid_sizes::NTuple{3,Int}, N)
+function calc_bcs!(T, T_mask, grid_sizes::NTuple{3,Int}, N)
     nx, ny, nz = grid_sizes
     for j in 1:ny, i in 1:nx, n in 1:N
-        T[i,j,n] = min(max(2*T[i,j,n+1] - T[i,j,n+2], T[i,j,n+2]), T[i,j,n])
+        T_mask[i,j,n] || (T[i,j,n] = min(max(2*T[i,j,n+1] - T[i,j,n+2], T[i,j,n+2]), T[i,j,n]))
         k = nz - n + 1
-        T[i,j,k] = min(max(2*T[i,j,k-1] - T[i,j,k-2], T[i,j,k-2]), T[i,j,k])
+        T_mask[i,j,k] || (T[i,j,k] = min(max(2*T[i,j,k-1] - T[i,j,k-2], T[i,j,k-2]), T[i,j,k]))
     end
     for k in 1:nz, j in 1:ny, n in 1:N
-        T[n,j,k] = min(max(2*T[n+1,j,k] - T[n+2,j,k], T[n+2,j,k]), T[n,j,k])
+        T_mask[n,j,k] || (T[n,j,k] = min(max(2*T[n+1,j,k] - T[n+2,j,k], T[n+2,j,k]), T[n,j,k]))
         i = nx - n + 1
-        T[i,j,k] = min(max(2*T[i-1,j,k] - T[i-2,j,k], T[i-2,j,k]), T[i,j,k])
+        T_mask[i,j,k] || (T[i,j,k] = min(max(2*T[i-1,j,k] - T[i-2,j,k], T[i-2,j,k]), T[i,j,k]))
     end
     for k in 1:nz, i in 1:nx, n in 1:N
-        T[i,n,k] = min(max(2*T[i,n+1,k] - T[i,n+2,k], T[i,n+2,k]), T[i,n,k])
+        T_mask[i,n,k] || (T[i,n,k] = min(max(2*T[i,n+1,k] - T[i,n+2,k], T[i,n+2,k]), T[i,n,k]))
         j = ny - n + 1
-        T[i,j,k] = min(max(2*T[i,j-1,k] - T[i,j-2,k], T[i,j-2,k]), T[i,j,k])
+        T_mask[i,j,k] || (T[i,j,k] = min(max(2*T[i,j-1,k] - T[i,j-2,k], T[i,j-2,k]), T[i,j,k]))
     end
 end
 
@@ -555,16 +558,42 @@ end
 
 
 # Main
+function run_stage!(t_grid, t_mask, t_old, error_buffer, lxfs, spacings, solid, viscosities,
+                    wm_index, max_iter, tol, criterion, L2_error, L∞_error, status, isrc)
+    grid_sizes = size(t_grid)
+    ns = stencil_width(lxfs)
+    sweeps = generate_sweeps(grid_sizes, ns)
+    copyto!(t_old, t_grid)
+    for _ in 1:max_iter
+        @inbounds for sweep_ranges in sweeps
+            for idx in Iterators.product(sweep_ranges...)
+                I = CartesianIndex(idx)
+                t_mask[I] || calc_time!(t_grid, I, lxfs, spacings, solid, viscosities, wm_index)
+            end
+            calc_bcs!(t_grid, t_mask, grid_sizes, ns)
+        end
+
+        @. error_buffer = t_grid - t_old
+        push!(L2_error, norm(error_buffer, 2))
+        push!(L∞_error, norm(error_buffer, Inf))
+        update!(status, isrc, L∞_error[end])
+
+        err = criterion == :L2 ? L2_error[end] : L∞_error[end]
+        (!isfinite(err) || any(<(0), t_grid)) && return false
+        err < tol && return true
+        copyto!(t_old, t_grid)
+    end
+    return false
+end
+
 function fast_sweep(
     velmod::Union{String, AbstractArray},
     sources::Union{String, AbstractVector, Tuple},
     wavemode::Symbol,
     scheme::Symbol;
-    max_iter::Int  = 1000,
+    max_iter::Int  = 5000,
     criterion::Symbol = :L8,
     tol::Float64   = 1e-6,
-    viscosity_buffer::Float64 = 2.0,
-    max_unique::Union{Int, Nothing} = nothing,
     log_level::Symbol = :info,
     verbose::Bool  = false,
     save::Union{String, Nothing} = nothing,
@@ -587,24 +616,16 @@ function fast_sweep(
     D          = length(solid.coords)
     wm_index   = wavemode_index(Val(D), wavemode)
     lxfs       = scheme_from_symbol(scheme)
-    ns         = stencil_width(lxfs)
+    stages     = scheme == :LxFS1 ? (lxfs,) : (LxFS1(), lxfs)
     grid_sizes = ntuple(d -> length(solid.coords[d]), D)
     spacings   = ntuple(d -> solid.coords[d][2] - solid.coords[d][1], Val(D))
-    colons     = ntuple(_ -> (:), D)
-    sweeps     = generate_sweeps(grid_sizes, ns)
+    criterion in (:L2, :L8) || error("Unsupported convergence criterion: $criterion. Use :L2 or :L8.")
 
     @logger :info "Fast sweeping | Grid: $(join(grid_sizes, " × ")) | Wavemode: $wavemode | Scheme: $scheme | " *
                   "Sources: $(length(sources)) | Threads: $(Threads.nthreads())"
 
-    viscosities = compute_viscosities(solid; viscosity_buffer, max_unique)
+    viscosities = compute_viscosities(solid)
     @logger :debug "Artificial viscosities ($wavemode): $(viscosities[wm_index])"
-
-    T_grid = fill(INF_VAL, length(sources), grid_sizes...)
-    T_mask = falses(length(sources), grid_sizes...)
-
-    for s in eachindex(sources)
-        init_source_region!(solid, view(T_grid, s, colons...), view(T_mask, s, colons...),sources[s], ns, wm_index)
-    end
 
     nsrc     = length(sources)
     results  = Vector{FastSweepResult{D}}(undef, nsrc)
@@ -612,45 +633,27 @@ function fast_sweep(
 
     Threads.@threads for isrc in eachindex(sources)
 
-        t_grid       = view(T_grid, isrc, colons...)
-        t_mask       = view(T_mask, isrc, colons...)
-        t_old        = copy(t_grid)
-        error_buffer = similar(Array(t_grid))
+        t_grid       = fill(INF_VAL, grid_sizes)
+        t_mask       = falses(grid_sizes)
+        t_old        = similar(t_grid)
+        error_buffer = similar(t_grid)
 
         t_start = time()
         converged = false
         L2_error  = Float64[INF_VAL]
         L∞_error  = Float64[INF_VAL]
 
-        for iter in 1:max_iter
-
-            @inbounds for sweep_ranges in sweeps
-                for idx in Iterators.product(sweep_ranges...)
-                    I = CartesianIndex(idx)
-                    t_mask[I] || calc_time!(t_grid, I, lxfs, spacings, solid, viscosities[wm_index], wm_index)
-                end
-                calc_bcs!(t_grid, grid_sizes, ns)
-            end
-
-            if any(<(0), t_grid)
-                finish!(status, isrc, :warn, "Source $isrc unstable at iteration $iter, try larger viscosity_buffer.")
+        for stage in stages
+            # Keep the previous solution outside the stencil-dependent source region.
+            fill!(t_mask, false)
+            init_source_region!(solid, t_grid, t_mask, sources[isrc], stencil_width(stage), wm_index)
+            converged = run_stage!(t_grid, t_mask, t_old, error_buffer, stage, spacings, solid,
+                                   viscosities[wm_index], wm_index, max_iter, tol, criterion,
+                                   L2_error, L∞_error, status, isrc)
+            if !converged
+                finish!(status, isrc, :warn, "Source $isrc failed to converge in $(nameof(typeof(stage))).")
                 break
             end
-
-            @. error_buffer = t_grid - t_old
-            push!(L2_error, norm(error_buffer, 2))
-            push!(L∞_error, norm(error_buffer, Inf))
-            update!(status, isrc, L∞_error[end])
-
-            if criterion == :L2
-                L2_error[end] < tol && (converged = true; break)
-            elseif criterion == :L8
-                L∞_error[end] < tol && (converged = true; break)
-            else 
-                error("Unsupported convergence criterion: $criterion. Use :L2 or :L8.")
-            end
-
-            copyto!(t_old, t_grid)
         end
 
         time_taken = time() - t_start
@@ -658,9 +661,6 @@ function fast_sweep(
         if converged
             finish!(status, isrc, :info, @sprintf("Source %d converged after %d iterations | L2: %.5e | L∞: %.5e | %.2f s",
                                                   isrc, n_iter, L2_error[end], L∞_error[end], time_taken))
-        elseif n_iter == max_iter
-            finish!(status, isrc, :warn, @sprintf("Source %d did not converge within %d iterations | L2: %.5e | L∞: %.5e | %.2f s",
-                                                  isrc, max_iter, L2_error[end], L∞_error[end], time_taken))
         end
 
         results[isrc] = FastSweepResult{D}(t_grid, converged, L2_error, L∞_error, time_taken)

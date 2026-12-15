@@ -5,3 +5,5 @@
 /.dev
 /.DS_Store
 /.venv
+/dev/
+/examples/data/marmousi2/
